@@ -1,0 +1,106 @@
+
+name: Build Filen Android APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout source and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.4.2
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK tools
+        uses: android-actions/setup-android@v3
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            meson ninja-build nasm \
+            python3 python3-dev \
+            build-essential clang cmake \
+            git unzip zip pkg-config
+
+      - name: Install Android SDK and NDK
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0" \
+            "ndk;27.1.12297006"
+
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal
+
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          source "$HOME/.cargo/env"
+
+          rustup toolchain install stable
+          cargo install --locked --version 4.1.2 cargo-ndk
+
+      - name: Install Rust Android targets
+        run: |
+          cd packages/filen-mobile/filen-rs
+          rustup target add aarch64-linux-android x86_64-linux-android
+
+      - name: Install JavaScript dependencies
+        run: |
+          pnpm install --frozen-lockfile
+
+      - name: Prepare Hermes Gradle fix
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cp packages/filen-mobile/gradle/hermes-unzip.init.gradle.kts \
+            "$HOME/.gradle/init.d/hermes-unzip.init.gradle.kts"
+
+      - name: Generate Android project and compile native code
+        run: |
+          cd packages/filen-mobile
+          pnpm run prebuild:ci:android
+
+      - name: Build release APK
+        run: |
+          cd packages/filen-mobile/android
+          ./gradlew --no-daemon --stacktrace assembleRelease
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Filen-Android-APK
+          path: packages/filen-mobile/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
