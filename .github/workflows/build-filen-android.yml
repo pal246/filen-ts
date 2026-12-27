@@ -1,106 +1,102 @@
-
 name: Build Filen Android APK
 
 on:
-  workflow_dispatch:
+  workflow_dispatch: # Manual trigger only — never fires on random commits
 
-permissions:
-  contents: read
+env:
+  # Cross-check these 4 values against upstream's Android workflow in .github/workflows/
+  ANDROID_PLATFORM: "android-37.0"
+  ANDROID_BUILD_TOOLS: "37.0.0"
+  ANDROID_NDK: "27.1.12297006"
+  CARGO_NDK_VERSION: "4.1.2"
 
 jobs:
-  build:
+  build-android:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 90
 
     steps:
-      - name: Checkout source and submodules
+      - name: Checkout repository with all submodules
         uses: actions/checkout@v4
         with:
           submodules: recursive
-          fetch-depth: 0
 
-      - name: Install pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 12.4.2
-
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-
-      - name: Install Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Install Android SDK tools
-        uses: android-actions/setup-android@v3
-
-      - name: Install Linux build dependencies
+      - name: Install native build tools (meson, ninja, nasm)
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            meson ninja-build nasm \
-            python3 python3-dev \
-            build-essential clang cmake \
-            git unzip zip pkg-config
+          sudo apt-get install -y meson ninja-build nasm pkg-config
 
-      - name: Install Android SDK and NDK
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Enable Corepack / pnpm (uses root packageManager version)
         run: |
-          yes | sdkmanager --licenses
-          sdkmanager --install \
-            "platform-tools" \
-            "platforms;android-37.0" \
-            "build-tools;37.0.0" \
-            "ndk;27.1.12297006"
+          corepack enable
+          pnpm --version
 
-          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
 
-      - name: Install Rust
+      - name: Setup Android SDK tools
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools"
+
+      - name: Install Android SDK platform, build-tools, and NDK
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platforms;${ANDROID_PLATFORM}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "ndk;${ANDROID_NDK}"
+          # Workaround for actions/runner-images#13859 when Gradle expects android-37
+          if [ "${ANDROID_PLATFORM}" = "android-37.0" ] && [ ! -e "${ANDROID_SDK_ROOT}/platforms/android-37" ]; then
+            ln -s "${ANDROID_SDK_ROOT}/platforms/android-37.0" "${ANDROID_SDK_ROOT}/platforms/android-37"
+          fi
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK}" >> "$GITHUB_ENV"
 
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          source "$HOME/.cargo/env"
+      - name: Setup Rust and Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
-          rustup toolchain install stable
-          cargo install --locked --version 4.1.2 cargo-ndk
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version "${CARGO_NDK_VERSION}" --locked
 
-      - name: Install Rust Android targets
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Prebuild Android project
+        # Verify this exact script name in packages/filen-mobile/package.json or root package.json
+        run: pnpm --filter @filen/mobile run prebuild:ci:android
+
+      - name: Build Release APK
+        working-directory: packages/filen-mobile/android
+        run: ./gradlew --no-daemon --stacktrace assembleRelease
+
+      - name: Sign APK if unsigned (so Android allows installation)
         run: |
-          cd packages/filen-mobile/filen-rs
-          rustup target add aarch64-linux-android x86_64-linux-android
+          APK_DIR="packages/filen-mobile/android/app/build/outputs/apk/release"
+          ls -la "$APK_DIR"
+          UNSIGNED=$(find "$APK_DIR" -name "*-unsigned.apk" | head -n 1)
+          if [ -n "$UNSIGNED" ]; then
+            keytool -genkeypair -v -keystore /tmp/selfsign.jks \
+              -alias filen -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass filenbuild -keypass filenbuild -dname "CN=FilenSelfBuild"
+            "${ANDROID_SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/zipalign" -p 4 "$UNSIGNED" /tmp/aligned.apk
+            "${ANDROID_SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" sign \
+              --ks /tmp/selfsign.jks --ks-pass pass:filenbuild --key-pass pass:filenbuild \
+              --out "$APK_DIR/filen-mobile-signed.apk" /tmp/aligned.apk
+          fi
 
-      - name: Install JavaScript dependencies
-        run: |
-          pnpm install --frozen-lockfile
-
-      - name: Prepare Hermes Gradle fix
-        run: |
-          mkdir -p "$HOME/.gradle/init.d"
-          cp packages/filen-mobile/gradle/hermes-unzip.init.gradle.kts \
-            "$HOME/.gradle/init.d/hermes-unzip.init.gradle.kts"
-
-      - name: Generate Android project and compile native code
-        run: |
-          cd packages/filen-mobile
-          pnpm run prebuild:ci:android
-
-      - name: Build release APK
-        run: |
-          cd packages/filen-mobile/android
-          ./gradlew --no-daemon --stacktrace assembleRelease
-
-      - name: Upload APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: Filen-Android-APK
-          path: packages/filen-mobile/android/app/build/outputs/apk/release/app-release.apk
+          path: packages/filen-mobile/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
-          retention-days: 14
