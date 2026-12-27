@@ -64,6 +64,17 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
+      - name: Install wild linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wild
+
+      - name: Verify wild linker on system PATH
+        run: |
+          which wild
+          wild --version
+          sudo ln -sf "$(which wild)" /usr/local/bin/wild
+
       - name: Install Android targets for repo-pinned Rust toolchains
         run: |
           while IFS= read -r tf; do
