@@ -1,10 +1,9 @@
 name: Build Filen Android APK
 
 on:
-  workflow_dispatch: # Manual trigger only — never fires on random commits
+  workflow_dispatch:
 
 env:
-  # Cross-check these 4 values against upstream's Android workflow in .github/workflows/
   ANDROID_PLATFORM: "android-37.0"
   ANDROID_BUILD_TOOLS: "37.0.0"
   ANDROID_NDK: "27.1.12297006"
@@ -21,17 +20,17 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install native build tools (meson, ninja, nasm)
+      - name: Install native build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y meson ninja-build nasm pkg-config
+          sudo apt-get install -y meson ninja-build nasm pkg-config cmake clang libclang-dev
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
           node-version: "24"
 
-      - name: Enable Corepack / pnpm (uses root packageManager version)
+      - name: Enable Corepack and pnpm
         run: |
           corepack enable
           pnpm --version
@@ -54,16 +53,33 @@ jobs:
             "platforms;${ANDROID_PLATFORM}" \
             "build-tools;${ANDROID_BUILD_TOOLS}" \
             "ndk;${ANDROID_NDK}"
-          # Workaround for actions/runner-images#13859 when Gradle expects android-37
           if [ "${ANDROID_PLATFORM}" = "android-37.0" ] && [ ! -e "${ANDROID_SDK_ROOT}/platforms/android-37" ]; then
             ln -s "${ANDROID_SDK_ROOT}/platforms/android-37.0" "${ANDROID_SDK_ROOT}/platforms/android-37"
           fi
           echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK}" >> "$GITHUB_ENV"
 
       - name: Setup Rust and Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install Android targets for repo-pinned Rust toolchains
+        run: |
+          while IFS= read -r tf; do
+            dir="$(dirname "$tf")"
+            echo "Configuring Rust toolchain in: $dir"
+            (
+              cd "$dir"
+              rustup show active-toolchain
+              rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+            )
+          done < <(find . -not -path "*/.git/*" -not -path "*/node_modules/*" \( -name "rust-toolchain.toml" -o -name "rust-toolchain" \))
+          rustup toolchain install nightly-2026-02-20 --profile minimal \
+            --target aarch64-linux-android \
+            --target armv7-linux-androideabi \
+            --target x86_64-linux-android
+          rustup target list --toolchain nightly-2026-02-20 --installed
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --version "${CARGO_NDK_VERSION}" --locked
@@ -72,31 +88,35 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Prebuild Android project
-        # Verify this exact script name in packages/filen-mobile/package.json or root package.json
         run: pnpm --filter @filen/mobile run prebuild:ci:android
 
       - name: Build Release APK
         working-directory: packages/filen-mobile/android
         run: ./gradlew --no-daemon --stacktrace assembleRelease
 
-      - name: Sign APK if unsigned (so Android allows installation)
+      - name: Sign APK if unsigned
         run: |
           APK_DIR="packages/filen-mobile/android/app/build/outputs/apk/release"
           ls -la "$APK_DIR"
-          UNSIGNED=$(find "$APK_DIR" -name "*-unsigned.apk" | head -n 1)
-          if [ -n "$UNSIGNED" ]; then
+          mapfile -t UNSIGNED_APKS < <(find "$APK_DIR" -name "*-unsigned.apk")
+          if [ "${#UNSIGNED_APKS[@]}" -gt 0 ]; then
             keytool -genkeypair -v -keystore /tmp/selfsign.jks \
               -alias filen -keyalg RSA -keysize 2048 -validity 10000 \
               -storepass filenbuild -keypass filenbuild -dname "CN=FilenSelfBuild"
-            "${ANDROID_SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/zipalign" -p 4 "$UNSIGNED" /tmp/aligned.apk
-            "${ANDROID_SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" sign \
-              --ks /tmp/selfsign.jks --ks-pass pass:filenbuild --key-pass pass:filenbuild \
-              --out "$APK_DIR/filen-mobile-signed.apk" /tmp/aligned.apk
+            for apk in "${UNSIGNED_APKS[@]}"; do
+              base="$(basename "$apk" -unsigned.apk)"
+              dir="$(dirname "$apk")"
+              "${ANDROID_SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/zipalign" -f -p 4 "$apk" "/tmp/${base}-aligned.apk"
+              "${ANDROID_SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" sign \
+                --ks /tmp/selfsign.jks --ks-pass pass:filenbuild --key-pass pass:filenbuild \
+                --out "${dir}/${base}-signed.apk" "/tmp/${base}-aligned.apk"
+              rm -f "$apk"
+            done
           fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: Filen-Android-APK
-          path: packages/filen-mobile/android/app/build/outputs/apk/release/*.apk
+          path: packages/filen-mobile/android/app/build/outputs/apk/release/**/*.apk
           if-no-files-found: error
